@@ -1,4 +1,4 @@
-# AlphaGo Zero on 9x9
+# Go Deep
 
 A reproduction of AlphaGo Zero (Silver et al., 2017) on a 9x9 board in JAX. [Pgx](https://github.com/sotetsuk/pgx) plays Go on the GPU and [Mctx](https://github.com/google-deepmind/mctx) runs the batch of searches. The results are on the [experiment page](https://wenhaochai.com/exps/agz9.html).
 
