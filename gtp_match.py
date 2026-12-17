@@ -1,6 +1,7 @@
 """A net with search against a GTP program (GNU Go, KataGo) on 9x9, area scoring, komi 7.5, many games at once. One JSON line with the result.
 
-The program plays in its own process per game; the board here (Pgx) is the referee, so both sides are scored by Tromp-Taylor counting. GNU Go gets
+The program plays in its own process per game; the board here (Pgx) is the referee, so both sides are scored by Tromp-Taylor counting. Suicide is illegal
+here, so KataGo gets `suicide false` (Tromp-Taylor allows it for several stones: 4 of 11 matches stopped at such a move). GNU Go gets
 --capture-all-dead, since a dead stone left on the board counts as alive.
 """
 import argparse, json, pickle, subprocess, time
@@ -75,12 +76,12 @@ def main():
     def think(w, st, key):
         k1, k2 = jax.random.split(key)
         pi, v, _ = search(net, w, st, k1, cfg.sims, 0.0, 1.5)
-        return choose(pi, st._step_count, k2, cfg.warm), v
+        return choose(pi, st.step_count, k2, cfg.warm), v
 
     step = jax.jit(_step)
     prog = [GTP(command(cfg.engine, cfg.level, cfg.seed * 1000 + g)) for g in range(n)]
     for q in prog:
-        for s in ('boardsize 9', 'clear_board', 'komi 7.5') + (() if cfg.engine == 'gnugo' else ('kata-set-rules tromp-taylor',)):
+        for s in ('boardsize 9', 'clear_board', 'komi 7.5') + (() if cfg.engine == 'gnugo' else ('kata-set-rules tromp-taylor', 'kata-set-rule suicide false')):
             q.ask(s)
     net_black = np.arange(n) % 2 == 0
     key = jax.random.key(cfg.seed)

@@ -1,4 +1,4 @@
-"""AlphaGo Zero (Silver et al. 2017, Nature) on a 9x9 board, in JAX: Pgx plays Go on the GPU, Mctx runs a batch of searches.
+"""AlphaGo Zero (Silver et al. 2017, Nature) on a 9x9 board, in JAX: go9.py plays Go on the GPU (the rules of Pgx go_9x9), search() runs a batch of searches.
 
 Kept from the paper: random start, self-play only; 17 input planes; one residual net with a policy and a value output; loss
 (z-v)^2 - pi log p + 1e-4 |w|^2; SGD with momentum 0.9; PUCT with Q = 0 for a move not yet tried; Dirichlet noise at the root (0.25);
@@ -16,16 +16,16 @@ from pathlib import Path
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
-import mctx
 import numpy as np
 import optax
-import pgx
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-env = pgx.make('go_9x9')
-A, S = env.num_actions, 9                      # 81 points and pass
-_step, _init = jax.vmap(env.step), jax.vmap(env.init)
+import go9
+
+A, S = 82, 9                                   # 81 points and pass
+_step, _init = go9.step, go9.init
 LOW = -1e9
+MAXLEN = 2 * 81                  # the longest game: Pgx ends a 9x9 game after 162 moves
 
 
 class Net(nn.Module):
@@ -69,43 +69,91 @@ def evaluate(net, w, state, key):
     return jnp.where(state.legal_action_mask, logits, LOW), v
 
 
-def _recurrent(net, w, key, action, state):
-    b = jnp.arange(action.shape[0])
-    mover = state.current_player
-    state = _step(state, action)
-    logits, v = evaluate(net, w, state, key)
-    # Below a finished game every value counts 0, but mctx still grows the tree there. A flat prior keeps that part shallow: with the net's peaked prior each visit
-    # went one level deeper, and the whole batch waits for the deepest tree (moves after move 75 took 4 times as long).
-    logits = jnp.where(state.terminated[:, None], 0., logits)
-    return mctx.RecurrentFnOutput(reward=state.rewards[b, mover], discount=jnp.where(state.terminated, 0., -1.),
-                                  prior_logits=logits, value=jnp.where(state.terminated, 0., v)), state
-
-
-def _q(tree, node):
-    """The raw Q, 0 for a move not yet tried; an illegal move is never chosen."""
-    return jnp.where(tree.children_prior_logits[node] > LOW / 10, tree.qvalues(node), LOW)
-
-
 def root_noise(logits, legal, key, eps, alpha=0.13):
-    """The paper's root prior (1 - eps) p + eps Dir(alpha) over the LEGAL moves. mctx draws the noise over all 82 moves and then drops the illegal ones, which leaves
-    a weight of about 0.14 instead of 0.25 when half of the moves are legal (the first two iterations of the main run were played that way)."""
+    """The paper's root prior (1 - eps) p + eps Dir(alpha) over the LEGAL moves. mctx drew the noise over all 82 moves and then dropped the illegal ones, which left
+    a weight of about 0.14 instead of 0.25 when half of the moves are legal (iterations 1 and 2 of the main run were played that way)."""
     n = jax.nn.softmax(jnp.where(legal, jax.random.loggamma(key, alpha, logits.shape), -jnp.inf))
     p = (1 - eps) * jax.nn.softmax(logits) + eps * n
     return jnp.where(legal, jnp.log(jnp.maximum(p, 1e-30)), LOW)
 
 
 def search(net, w, state, key, sims, noise, cpuct):
+    """A batch of PUCT searches: the search of mctx.muzero_policy 0.0.71 as this program used it, with the same random numbers.
+    Q = 0 for a move not yet tried; below a finished game every value is 0 and the prior flat, which keeps that part of the tree shallow
+    (with the net's peaked prior each visit went one level deeper, and the whole batch waits for the deepest tree).
+    The tree is a set of flat arrays over its nodes, node 0 the root and node i + 1 added by simulation i: the Go state, the prior logits,
+    the children, the visits N, the mean value V for the player to move, the reward R and discount D (0 into a finished game, else -1) of the
+    move into the node. Selection records its path; the backup is one gather and one scatter over the path.
+    Returns the visit shares of the root moves, the root value and the Q of each root move."""
+    B, M = state.terminated.shape[0], sims + 1
+    b, k = jnp.arange(B), jnp.arange(M)
     k1, k2, k3 = jax.random.split(key, 3)
     logits, v = evaluate(net, w, state, k1)
     if noise:
         logits = root_noise(logits, state.legal_action_mask, k3, noise)
-    out = mctx.muzero_policy(params=w, rng_key=k2, root=mctx.RootFnOutput(prior_logits=logits, value=v, embedding=state),
-                             recurrent_fn=functools.partial(_recurrent, net), num_simulations=sims,
-                             invalid_actions=~state.legal_action_mask, qtransform=_q, dirichlet_fraction=0.0,
-                             pb_c_init=cpuct, pb_c_base=1e9, temperature=1.0)
-    t = out.search_tree
-    q = t.children_rewards[:, 0] + t.children_discounts[:, 0] * t.children_values[:, 0]
-    return out.action_weights, t.node_values[:, 0], q
+    key = jax.random.split(k2, 3)[2]                                       # mctx: keys for its sample of a move, its Dirichlet noise (weight 0) and the search
+    logits = jnp.log(jnp.maximum(jax.nn.softmax(logits), jnp.finfo(jnp.float32).tiny))      # mctx: the root prior to probabilities and back
+    bad = ~state.legal_action_mask
+    logits = jnp.where(bad, jnp.finfo(jnp.float32).min, logits - logits.max(-1, keepdims=True))
+    t = dict(state=jax.tree.map(lambda x: jnp.zeros((B, M) + x.shape[1:], x.dtype).at[:, 0].set(x), state),
+             logits=jnp.zeros((B, M, A)).at[:, 0].set(logits), child=jnp.zeros((B, M, A), jnp.int32),
+             N=jnp.zeros((B, M), jnp.int32).at[:, 0].set(1), V=jnp.zeros((B, M)).at[:, 0].set(v), R=jnp.zeros((B, M)), D=jnp.zeros((B, M)))
+
+    def edges(t, node):
+        """Visits and Q of the moves from each board's node (0 and 0 for a move not tried: node 0 has R = D = 0)."""
+        c = t['child'][b, node]
+        return c, jnp.where(c > 0, t['N'][b[:, None], c], 0), t['R'][b[:, None], c] + t['D'][b[:, None], c] * t['V'][b[:, None], c]
+
+    def pick(t, node, keys, root):
+        """mctx.muzero_action_selection: PUCT with c_puct + log((N + 1e9 + 1) / 1e9), an illegal move at Q = LOW, ties broken by noise of 1e-7."""
+        _, n, q = edges(t, node)
+        lg, nv = t['logits'][b, node], t['N'][b, node][:, None]
+        u = jnp.sqrt(nv) * (cpuct + jnp.log((nv + 1e9 + 1.) / 1e9)) * jax.nn.softmax(lg) / (n + 1)
+        x = jnp.where(lg > LOW / 10, q, LOW) + u + 1e-7 * jax.vmap(lambda k: jax.random.uniform(k, (A,)))(keys)
+        return jnp.argmax(jnp.where(root & bad, -jnp.inf, x), -1)
+
+    def simulate(s, c):
+        key, t = c
+        key, ks, ke = jax.random.split(key, 3)
+
+        def walk(c):                                                       # one level down on every board that has not reached a new node
+            i, node, a, nxt, depth, path, keys, on = c
+            keys = jax.vmap(jax.random.split)(keys)
+            node = jnp.where(on, nxt, node)
+            a = jnp.where(on, pick(t, node, keys[:, 1], i == 0), a)
+            path = path.at[b, jnp.where(on, i, M)].set(node, mode='drop')
+            nxt = t['child'][b, node, a]
+            return i + 1, node, a, nxt, jnp.where(on, i + 1, depth), path, keys[:, 0], on & (nxt > 0)
+
+        z = jnp.zeros(B, jnp.int32)
+        _, node, a, _, L, path, _, _ = jax.lax.while_loop(lambda c: c[-1].any(), walk, (jnp.int32(0), z, z, z, z, jnp.zeros((B, M), jnp.int32),
+                                                                                       jax.random.split(ks, B), jnp.ones(B, bool)))
+        # the new node s + 1: the move a from node
+        new = s + 1
+        par = jax.tree.map(lambda x: x[b, node], t['state'])
+        st = _step(par, a)
+        logits, v = evaluate(net, w, st, ke)
+        end = st.terminated
+        t = dict(state=jax.tree.map(lambda x, y: x.at[:, new].set(y), t['state'], st), logits=t['logits'].at[:, new].set(jnp.where(end[:, None], 0., logits)),
+                 child=t['child'].at[b, node, a].set(new), N=t['N'].at[:, new].set(1), V=t['V'].at[:, new].set(jnp.where(end, 0., v)),
+                 R=t['R'].at[:, new].set(st.rewards[b, par.current_player]), D=t['D'].at[:, new].set(jnp.where(end, 0., -1.)))
+        # backup: node i of the path gets G_i = R_i+1 + D_i+1 G_i+1 (G_L the new value). D is -1 down to the first finished game at depth f,
+        # 0 below it, and R is 0 but at f: G_i = (-1)^(f-1-i) (R_f, or the new value when no game ends on the path) above f, 0 below
+        path = path.at[b, L].set(new)
+        end = (k >= 1) & (k <= L[:, None]) & (t['D'][b[:, None], path] == 0)
+        f = jnp.where(end.any(-1), jnp.argmax(end, -1), L + 1)
+        g = jnp.where(f <= L, t['R'][b, path[b, f.clip(0, M - 1)]], t['V'][:, new])
+        G = jnp.where(k < f[:, None], jnp.where((f[:, None] - 1 - k) % 2 == 0, 1., -1.) * g[:, None], 0.)
+        n, V = t['N'][b[:, None], path], t['V'][b[:, None], path]
+        up = jnp.where(k < L[:, None], path, M)
+        t['V'] = t['V'].at[b[:, None], up].set((V * n + G) / (n + 1.), mode='drop')
+        t['N'] = t['N'].at[b[:, None], up].set(n + 1, mode='drop')
+        return key, t
+
+    _, t = jax.lax.fori_loop(0, sims, simulate, (key, t))
+    _, n, q = edges(t, jnp.zeros(B, jnp.int32))
+    total = n.sum(-1, keepdims=True)
+    return jnp.where(total > 0, n / jnp.maximum(total, 1), 1 / A), t['V'][:, 0], q
 
 
 def choose(pi, ply, key, warm=8):
@@ -121,7 +169,7 @@ def make_selfplay(net, mesh, cfg):
             state, full, key = c
             key, k1, k2, k3, k4 = jax.random.split(key, 5)
             pi, v, q = search(net, w, state, k1, cfg.sims, 0.25, cfg.cpuct)
-            a = choose(pi, state._step_count, k2)
+            a = choose(pi, state.step_count, k2)
             b = jnp.arange(a.shape[0])
             resign = (v < thr) & (q[b, jnp.argmax(pi, -1)] < thr) & ~full
             nxt = _step(state, a)
@@ -201,45 +249,64 @@ def make_train(net, tx):
 
 
 class Games:
-    """Turns chunks of moves into finished games, and holds the window of recent games."""
+    """Turns chunks of moves into finished games. The open game of each board waits in a fixed array: one write for each move, one copy for each finished game."""
 
-    def __init__(self, boards, window):
-        self.open = [[] for _ in range(boards)]
-        self.window, self.games = window, deque()
-        self.n_games = self.n_pos = 0
-        self.cache = None
+    def __init__(self, boards):
+        self.len, self.open = np.zeros(boards, np.int64), None
 
     def add(self, rec):
-        """rec: arrays (moves, boards, ...). Returns the finished games, each a dict of arrays over its moves."""
-        out, T = [], rec['done'].shape[0]
-        for b in range(rec['done'].shape[1]):
-            start = 0
-            for t in np.flatnonzero(rec['done'][:, b]):
-                parts = self.open[b] + [{k: rec[k][start:t + 1, b] for k in ('obs', 'pi', 'a', 'v')}]
-                g = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
-                n = len(g['a'])
-                g['z'] = (int(rec['z'][t, b]) * (-1) ** (n - 1 - np.arange(n))).astype(np.int8)
-                g['full'], g['resign'] = bool(rec['full'][t, b]), bool(rec['resign'][t, b])
-                out.append(g)
-                self.open[b], start = [], t + 1
-            if start < T:
-                self.open[b].append({k: rec[k][start:, b].copy() for k in ('obs', 'pi', 'a', 'v')})
-        self.extend(out)
-        return out
+        """rec: arrays (moves, boards, ...). Returns the finished games, board by board, each a dict of arrays over its moves."""
+        T, B = rec['done'].shape
+        if self.open is None:
+            self.open = {k: np.empty((B, MAXLEN) + rec[k].shape[2:], rec[k].dtype) for k in ('obs', 'pi', 'a', 'v')}
+        out, b = [], np.arange(B)
+        for t in range(T):
+            for k, x in self.open.items():
+                x[b, self.len] = rec[k][t]
+            self.len += 1
+            for j in np.flatnonzero(rec['done'][t]):
+                n = self.len[j]
+                g = {k: x[j, :n].copy() for k, x in self.open.items()}
+                g['z'] = (int(rec['z'][t, j]) * (-1) ** (n - 1 - np.arange(n))).astype(np.int8)
+                g['full'], g['resign'] = bool(rec['full'][t, j]), bool(rec['resign'][t, j])
+                out.append((j, g))
+            self.len[rec['done'][t]] = 0
+        return [g for _, g in sorted(out, key=lambda x: x[0])]          # stable: the games of one board stay in order
+
+
+class Window:
+    """The positions of the last `size` games, oldest first, in a ring: a new game is written once, an old one leaves by moving the start."""
+
+    def __init__(self, size):
+        self.size, self.lens, self.cols = size, deque(), None
+        self.start = self.len = self.n_games = self.n_pos = 0
 
     def extend(self, games):
-        self.games.extend(games)
         self.n_games += len(games)
         self.n_pos += sum(len(g['a']) for g in games)
-        while len(self.games) > self.window:
-            self.games.popleft()
-
-    def freeze(self):
-        self.cache = {k: np.concatenate([g[k] for g in self.games]) for k in ('obs', 'pi', 'z')}
+        games = games[max(0, len(games) - self.size):]
+        if not games:
+            return
+        for _ in range(len(self.lens) + len(games) - self.size):
+            n = self.lens.popleft()
+            self.start, self.len = (self.start + n) % len(self.cols['z']), self.len - n
+        new = {k: np.concatenate([g[k] for g in games]) for k in ('obs', 'pi', 'z')}
+        m, cap = len(new['z']), len(self.cols['z']) if self.cols else 0
+        if self.len + m > cap:                                     # grow, oldest first from 0
+            old = self.start + np.arange(self.len)
+            cap = (self.len + m) * 3 // 2
+            self.cols = {k: np.concatenate([self.cols[k][old % len(self.cols[k])] if self.cols else x[:0], np.empty((cap - self.len,) + x.shape[1:], x.dtype)])
+                         for k, x in new.items()}
+            self.start = 0
+        at, k = (self.start + self.len) % cap, min(m, cap - (self.start + self.len) % cap)
+        for c, x in new.items():
+            self.cols[c][at:at + k], self.cols[c][:m - k] = x[:k], x[k:]
+        self.len += m
+        self.lens.extend(len(g['a']) for g in games)
 
     def sample(self, rng, n):
-        i = rng.integers(0, len(self.cache['z']), n)
-        return self.cache['obs'][i], self.cache['pi'][i], self.cache['z'][i]
+        i = (self.start + rng.integers(0, self.len, n)) % len(self.cols['z'])
+        return self.cols['obs'][i], self.cols['pi'][i], self.cols['z'][i]
 
 
 def save_games(path, games):
@@ -291,7 +358,7 @@ class SelfPlay:
             mesh = jax.make_mesh((1,), ('d',), devices=[d])
             one, shard = NamedSharding(mesh, P()), NamedSharding(mesh, P('d'))
             state = jax.device_put(jax.jit(_init)(jax.random.split(jax.random.fold_in(jax.random.key(seed), i), self.n)), shard)
-            self.gpus.append(dict(play=make_selfplay(net, mesh, cfg), one=one, open=Games(self.n, 0),
+            self.gpus.append(dict(play=make_selfplay(net, mesh, cfg), one=one, open=Games(self.n),
                                   carry=(state, jax.device_put(rng.random(self.n) < 0.1, shard), keys_for(mesh, shard, seed + 1 + i))))
 
     def run(self, w, thr, want, say):
@@ -367,7 +434,7 @@ def main():
     w = net.init(jax.random.key(cfg.seed), jnp.zeros((1, 9, 9, 17)))
     ts = (w['params'], w['batch_stats'], tx.init(w['params']))
     best = w
-    buf = Games(cfg.boards, cfg.window)
+    buf, loaded = Window(cfg.window), []
     meta = dict(it=0, steps=0, thr=-1.1, debt=0., n_games=0, n_pos=0, best_it=0)
     if (out / 'state.pkl').exists():
         d = pickle.load(open(out / 'state.pkl', 'rb'))
@@ -381,7 +448,8 @@ def main():
             if need <= 0:
                 break
         for f in reversed(files):
-            buf.extend(load_games(f))
+            loaded += load_games(f)
+        buf.extend(loaded)
         buf.n_games, buf.n_pos = meta['n_games'], meta['n_pos']
         print('resumed', meta, flush=True)
     else:
@@ -392,7 +460,7 @@ def main():
     seed = cfg.seed + 1000 * (meta['it'] + 1) + 500 * (out / 'games' / f"{meta['it'] + 1:05d}.npz").exists()      # those games came from the seed without 500: not the same games again
     rng = np.random.default_rng(seed)
     selfplay = SelfPlay(net, cfg, seed)
-    recent = deque(buf.games, maxlen=20000)
+    recent = deque(loaded[-cfg.window:], maxlen=20000)
 
     while buf.n_games < cfg.games:
         it = meta['it'] + 1
@@ -413,7 +481,6 @@ def main():
         new_pos = buf.n_pos - pos0
         # training
         t = time.time()
-        buf.freeze()
         lr = cfg.lr * (1 if buf.n_games < 0.57 * cfg.games else 0.1 if buf.n_games < 0.86 * cfg.games else 0.01)     # the paper: 400k, 600k of 700k steps
         meta['debt'] += new_pos * cfg.ratio / cfg.batch
         n, ms = int(meta['debt']), []

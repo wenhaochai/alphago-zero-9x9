@@ -1,12 +1,13 @@
 # Go Deep
 
-A reproduction of AlphaGo Zero (Silver et al., 2017) on a 9x9 board in JAX. [Pgx](https://github.com/sotetsuk/pgx) plays Go on the GPU and [Mctx](https://github.com/google-deepmind/mctx) runs the batch of searches. The results are on the [experiment page](https://wenhaochai.com/exps/agz9.html).
+A reproduction of AlphaGo Zero (Silver et al., 2017) on a 9x9 board in JAX. The rules of Go and the batch of searches run on the GPU. The main run used [Pgx](https://github.com/sotetsuk/pgx) and [Mctx](https://github.com/google-deepmind/mctx) for them; the code here is a faster version that gives the same games and the same visits in our tests (the version of the main run is in the first commits). The results are on the [experiment page](https://wenhaochai.com/exps/agz9.html).
 
 | File | Content |
 |---|---|
 | `agz.py` | net, search, self-play, training and gate of the main run |
 | `run.sh` | the main run: 20 blocks, 256 channels, 400 simulations, 1,000,000 games on 8 H100 |
 | `gtp_match.py` | matches against GNU Go or KataGo |
+| `go9.py`, `test_go9.py` | the 9x9 rules for a batch of boards, and their test against Pgx |
 | `league.py` | matches between nets, Elo ratings |
 | `short/train.py` | the same loop with a time limit, the gate beside the self-play, fresh BatchNorm statistics |
 | `short/stab.py` | how often the policy head dies at a learning rate and warm-up |

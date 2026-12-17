@@ -20,7 +20,7 @@ class Player:
             else:
                 pi, _, _ = search(net, w, state, k1, sims, 0.0, cpuct)
             b = jnp.arange(pi.shape[0])
-            nx = _step(state, choose(pi, state._step_count, k2))
+            nx = _step(state, choose(pi, state.step_count, k2))
             return nx, nx.rewards[b, state.current_player]
         self.move = functools.partial(move, self.w)
 

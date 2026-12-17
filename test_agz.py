@@ -50,7 +50,7 @@ for K in (1, 10, 41, 82):
     print(f'noise, {K} legal moves: mean largest part {top:.3f}, numpy {ref:.3f}')
     assert abs(top - ref) < 0.02
 
-step1 = jax.jit(env.step)
+step1 = jax.jit(_step)
 # 3. self-play with a small net, then the game assembly
 cfg = types.SimpleNamespace(sims=8, cpuct=1.5, chunk=60, match=8)
 mesh, rep, shard = devices()
@@ -59,20 +59,21 @@ w = jax.device_put(net.init(key, jnp.zeros((1, 9, 9, 17))), rep)
 play = make_selfplay(net, mesh, cfg)
 state, full = jax.device_put((_init(jax.random.split(key, 6)), jnp.array([True, False] * 3)), shard)
 k = keys_for(mesh, shard, 1)
-buf, done = Games(6, 1000), []
+buf, done = Games(6), []
 for _ in range(6):
     state, full, k, rec = play(w, state, full, k, jnp.float32(-1.1))
     done += buf.add(jax.tree.map(np.asarray, rec))
 print('games', len(done), 'lengths', [len(g['a']) for g in done])
 assert len(done) >= 6
 for g in done[:6]:                                 # replay the moves: same boards, same winner
-    s = env.init(key)
+    s = _init(jax.random.split(key, 1))
     for t, a in enumerate(g['a']):
         assert (np.unpackbits(g['obs'][t], count=81 * 17) == np.asarray(s.observation).reshape(-1)).all()
-        assert s.legal_action_mask[int(a)] and abs(g['pi'][t].sum() - 1) < 0.02 and (g['pi'][t][~np.asarray(s.legal_action_mask)] == 0).all()
-        mover = s.current_player
-        s = step1(s, int(a))
-    assert s.terminated and s.rewards[mover] == g['z'][-1] and (g['z'][:-1] == -g['z'][1:]).all()
+        legal = np.asarray(s.legal_action_mask[0])
+        assert legal[int(a)] and abs(g['pi'][t].sum() - 1) < 0.02 and (g['pi'][t][~legal] == 0).all()
+        mover = int(s.current_player[0])
+        s = step1(s, jnp.array([a], jnp.int32))
+    assert s.terminated[0] and s.rewards[0, mover] == g['z'][-1] and (g['z'][:-1] == -g['z'][1:]).all()
 save_games('x_agz_test.npz', done)
 back = load_games('x_agz_test.npz')
 os.remove('x_agz_test.npz')
@@ -86,11 +87,12 @@ assert set(np.unique(r)) <= {-1., 1.}
 tx = optax.trace(decay=0.9)
 ts = (w['params'], w['batch_stats'], tx.init(w['params']))
 train = make_train(net, tx)
-buf.freeze()
+win = Window(1000)
+win.extend(done)
 rng = np.random.default_rng(0)
 ls = []
 for i in range(60):
-    ts, m = train(ts, *buf.sample(rng, 256), jax.random.key(i), 1e-2)
+    ts, m = train(ts, *win.sample(rng, 256), jax.random.key(i), 1e-2)
     ls.append(float(m['loss']))
 print('loss', ls[0], ls[-1])
 assert ls[-1] < ls[0]
