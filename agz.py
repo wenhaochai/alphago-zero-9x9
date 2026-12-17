@@ -41,7 +41,11 @@ class Net(nn.Module):
             y = nn.relu(bn()(conv(self.width, (3, 3))(x)))
             y = bn()(conv(self.width, (3, 3))(y))
             x = nn.relu(x + y)
-        p = nn.relu(bn()(conv(2, (1, 1))(x))).reshape(x.shape[0], -1)
+        # No relu here, unlike the paper: the offset of this BatchNorm can jump below 0 and then both channels stay 0 for good. Nets trained before
+        # 2026-12-17 have a scale and an offset in this layer; they keep their relu.
+        old = not self.is_initializing() and f'BatchNorm_{2 * self.blocks + 1}' in self.variables['params']
+        p = bn(use_scale=old, use_bias=old)(conv(2, (1, 1))(x))
+        p = (nn.relu(p) if old else p).reshape(x.shape[0], -1)
         p = nn.Dense(A)(p.astype(jnp.float32))
         v = nn.relu(bn()(conv(1, (1, 1))(x))).reshape(x.shape[0], -1)
         v = nn.relu(nn.Dense(self.width)(v.astype(jnp.float32)))

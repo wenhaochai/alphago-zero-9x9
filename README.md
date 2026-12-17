@@ -1,6 +1,6 @@
 # Go Deep
 
-A reproduction of AlphaGo Zero (Silver et al., 2017) on a 9x9 board in JAX. The rules of Go and the batch of searches run on the GPU. The main run used [Pgx](https://github.com/sotetsuk/pgx) and [Mctx](https://github.com/google-deepmind/mctx) for them; the code here is a faster version that gives the same games and the same visits in our tests (the version of the main run is in the first commits). The results are on the [experiment page](https://wenhaochai.com/exps/agz9.html).
+A reproduction of AlphaGo Zero (Silver et al., 2017) on a 9x9 board in JAX. The rules of Go and the batch of searches run on the GPU. The main run used [Pgx](https://github.com/sotetsuk/pgx) and [Mctx](https://github.com/google-deepmind/mctx) for them; the code here is a faster version that gives the same games and the same visits in our tests (the version of the main run is in the first commits). The policy head has no ReLU and no learned scale or offset in its BatchNorm, unlike the paper, because with them the head died in some short runs; `agz.Net` still reads nets of the old kind. The results are on the [experiment page](https://wenhaochai.com/exps/agz9.html).
 
 | File | Content |
 |---|---|
@@ -25,7 +25,7 @@ python test_agz.py
 
 ```
 bash run.sh runs/main
-python short/train.py --out runs/6x96 --seconds 900 --blocks 6 --width 96 --sims 100 --boards 16384 --lr 0.05 --bn 16
+python short/train.py --out runs/6x96 --seconds 900 --blocks 6 --width 96 --sims 100 --boards 16384 --iter_games 5000 --lr 0.05 --bn 16
 python gtp_match.py --ckpt runs/main/ckpt/00024.pkl --blocks 20 --width 256 --sims 400 --engine gnugo --level 10 --games 64
 ```
 
